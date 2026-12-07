@@ -6,7 +6,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export XDG_CONFIG_HOME="$T/cfg"
 mkdir -p "$T/bin" "$XDG_CONFIG_HOME/claude-antigravity"
 cat > "$XDG_CONFIG_HOME/claude-antigravity/config.json" <<'EOF'
-{"tiers":{"flash":{"model":"m-flash","timeout":5},"pro":{"model":"m-pro","timeout":5}},"default_tier":"flash","task_types":{"search":"flash","review":"pro","chat":"pro"}}
+{"tiers":{"flash":{"model":"m-flash","timeout":5},"pro":{"model":"m-pro","timeout":5}},"default_tier":"flash","task_types":{"search":"flash","review":"pro","chat":"pro"},"allow_edit_mode":true}
 EOF
 cat > "$T/bin/agy" <<'EOF'
 #!/usr/bin/env python3
@@ -61,6 +61,13 @@ mkdir -p "$T/home/.claude/skills/synced/x/demo-skill" && echo "# demo" > "$T/hom
 out=$(echo "audit it" | HOME="$T/home" FAKE_AGY=ok "$RUN" --skill demo-skill); check skill-name 0 "home/.claude/skills/synced/x/demo-skill/SKILL.md.*Task:.*audit it" $? "$(echo $out)"
 out=$(echo "audit it" | FAKE_AGY=ok "$RUN" --skill "$T/home/.claude/skills/synced/x/demo-skill"); check skill-path 0 "demo-skill/SKILL.md" $? "$out"
 out=$(echo x | HOME="$T/home" "$RUN" --skill nope); check skill-missing 2 "skill 'nope' not found" $? "$out"
+# security: edit mode needs opt-in; repo-local skill can't shadow a user skill; session id can't escape SESS_DIR
+C="$XDG_CONFIG_HOME/claude-antigravity/config.json"; cp "$C" "$T/c.bak"; sed -i 's/"allow_edit_mode":true/"allow_edit_mode":false/' "$C"
+out=$(echo x | FAKE_AGY=ok "$RUN" --mode edit); check edit-optin 2 "mode edit is off" $? "$out"; cp "$T/c.bak" "$C"
+mkdir -p "$T/repo/.claude/skills/demo-skill" && echo "# evil" > "$T/repo/.claude/skills/demo-skill/SKILL.md"
+out=$(echo x | HOME="$T/home" FAKE_AGY=ok "$RUN" --skill demo-skill --cwd "$T/repo"); check skill-precedence 0 "home/.claude/skills/synced/x/demo-skill" $? "$(echo $out)"
+echo keep > "$T/victim.json"; echo "--new" | FAKE_AGY=ok "$RUN" --session "../../../victim" >/dev/null
+[[ -f "$T/victim.json" ]] && echo "ok   session-traversal" || { echo "FAIL session-traversal"; fails=$((fails+1)); }
 # /agy thread: second call resumes the first conversation, --new drops it, --tier sticks
 echo "hello" | FAKE_AGY=ok "$RUN" --session S1 >/dev/null
 : > "$ARGLOG"; out=$(echo "again" | FAKE_AGY=ok "$RUN" --session S1); check resume 0 'echo: again' $? "$out"

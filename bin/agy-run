@@ -143,13 +143,14 @@ def find_skill(name, cwd):
     import glob
     short = name.split(":")[-1]
     home = os.path.expanduser("~/.claude")
-    pats = [os.path.join(cwd or os.getcwd(), ".claude/skills", short, "SKILL.md"),
-            os.path.join(home, "skills", short, "SKILL.md"), os.path.join(home, "skills/*/*", short, "SKILL.md"),
-            os.path.join(home, "plugins/**/skills", short, "SKILL.md")]
-    hits = [h for pat in pats for h in glob.glob(pat, recursive=True)]
-    if not hits:
-        raise Fail("usage", "skill '%s' not found in .claude/skills, ~/.claude/skills or installed plugins. Pass its folder path instead." % name)
-    return os.path.dirname(max(hits, key=os.path.getmtime))  # newest copy if a plugin cache holds several versions
+    # Fixed precedence, so a repo can't shadow one of your skills: user > installed plugins > repo-local.
+    for pat in (os.path.join(home, "skills", short, "SKILL.md"), os.path.join(home, "skills/*/*", short, "SKILL.md"),
+                os.path.join(home, "plugins/**/skills", short, "SKILL.md"),
+                os.path.join(cwd or os.getcwd(), ".claude/skills", short, "SKILL.md")):
+        hits = glob.glob(pat, recursive=True)
+        if hits:
+            return os.path.dirname(max(hits, key=os.path.getmtime))  # newest copy if a plugin cache holds several versions
+    raise Fail("usage", "skill '%s' not found in ~/.claude/skills, installed plugins or .claude/skills. Pass its folder path instead." % name)
 
 
 def with_skills(prompt, skills, cwd):
@@ -175,6 +176,8 @@ def relay(args, prompt, cfg):
     model = tiers[tier]["model"]
     timeout = args.timeout or tiers[tier].get("timeout", 300)
     mode = args.mode or cfg.get("default_mode", "plan")
+    if mode == "edit" and not cfg.get("allow_edit_mode", False):
+        raise Fail("usage", "--mode edit is off: Gemini would change files without Claude's permission prompts. To allow it, set \"allow_edit_mode\": true in %s." % CONF_PATH)
     deny = cfg.get("readonly_deny", READONLY_DENY)
 
     prompt, extra_dirs = with_skills(prompt, args.skill, args.cwd)
@@ -208,6 +211,8 @@ def relay(args, prompt, cfg):
 
 def chat(args, prompt, cfg):
     """/agy: per-Claude-session thread. Leading --new / --tier X in the message are options."""
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", args.session)  # session id never becomes a path component as-is
+    path = os.path.join(SESS_DIR, key + ".json")
     words = prompt.split(None, 1)
     new = False
     while words and words[0] in ("--new", "--tier", "--skill"):
@@ -230,13 +235,11 @@ def chat(args, prompt, cfg):
         if new:
             print("agy-run: started a new thread; your next /agy message goes to a fresh conversation.")
             try:
-                os.remove(os.path.join(SESS_DIR, args.session + ".json"))
+                os.remove(path)
             except FileNotFoundError:
                 pass
             return
         raise Fail("usage", "empty message. Usage: /agy [--new] [--tier <name>] <message>")
-    key = re.sub(r"[^A-Za-z0-9_.-]", "_", args.session)
-    path = os.path.join(SESS_DIR, key + ".json")
     state = {}
     if not new:
         try:
@@ -271,7 +274,7 @@ def setup(args):
         for name, (prefs, tmo, analog) in TIER_PREFS.items():
             m = next((m for m in prefs if m in models), None) or next((m for m in models if m.startswith("gemini-")), models[0])
             tiers[name] = {"model": m, "timeout": tmo, "claude_analog": analog}
-        cfg = {"tiers": tiers, "task_types": TASK_TYPES, "default_tier": "hydrogen", "default_mode": "plan", "usage_log": True, "readonly_deny": READONLY_DENY}
+        cfg = {"tiers": tiers, "task_types": TASK_TYPES, "default_tier": "hydrogen", "default_mode": "plan", "allow_edit_mode": False, "usage_log": True, "readonly_deny": READONLY_DENY}
         os.makedirs(CONF_DIR, exist_ok=True)
         with open(CONF_PATH, "w") as f:
             json.dump(cfg, f, indent=2)

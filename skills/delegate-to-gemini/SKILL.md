@@ -31,7 +31,7 @@ AGY_TASK_7f3a
 
 To have Gemini apply one of your skills (for example an audit methodology), add `--skill <name>` (also `plugin:name` or a folder path; repeatable). agy reads that SKILL.md and its scripts/references itself. Add `--cwd <project dir>` to run Gemini in that project. To parallelize an audit, split it by area (one call per screen group, platform or criterion), each with the same `--skill`, then merge and verify the findings yourself.
 
-Add `--resume <conv id>` to continue a thread, and `--mode edit` only for changes the user approved (the default is read-only).
+Add `--resume <conv id>` to continue a thread, and `--mode edit` only for changes the user approved; it works only if the user set `allow_edit_mode` in the config (the default is read-only).
 
 Use the `agy:gemini-hydrogen` / `gemini-neon` / `gemini-carbon` subagents instead only when the user asks for them. They show up in the agents panel, but each one also costs about 10k Claude Haiku tokens plus the answer length again.
 

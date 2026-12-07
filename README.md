@@ -72,7 +72,7 @@ Errors are a single stdout line, `agy-run: error: …`, with a non-zero exit cod
 
 ## Using your Claude Code skills from Gemini
 
-`agy-run --skill <name>` (also `plugin:name` or a folder path; repeatable) tells agy to read that skill's `SKILL.md` and follow it, running its bundled scripts and reading its references from the skill's own folder. Nothing is copied or installed into agy. Skills are looked up in `<cwd>/.claude/skills`, `~/.claude/skills` (including synced skills) and installed plugins.
+`agy-run --skill <name>` (also `plugin:name` or a folder path; repeatable) tells agy to read that skill's `SKILL.md` and follow it, running its bundled scripts and reading its references from the skill's own folder. Nothing is copied or installed into agy. Skills are looked up in a fixed order, so a repo can't shadow one of your skills: `~/.claude/skills` (including synced skills), then installed plugins, then the repo's `.claude/skills`.
 
 Example: a parallel HCI audit of a project:
 
@@ -93,7 +93,8 @@ Limits: only the skill's text, scripts and references carry over. Plugins whose 
 
 ## Known limits
 
-- **Read-only is best-effort.** agy's own `--mode plan` is unusable headless: it auto-denies every shell command, which ends the turn with an empty `SUCCESS`. So `--mode plan` (the default) is agy's normal mode plus deny rules passed through agy's official `--settings` flag. Those rules block agy's file-write tools (`write_file(/)`) and common mutating commands by prefix (`rm`, `mv`, `git commit`, `sed -i`, …). Shell redirects such as `echo x > file` and interpreters (`python3 -c`, `bash -c`) are **not** blocked; agy's `--sandbox` doesn't block them either (tested). For untrusted tasks, run in a scratch checkout.
+- **Plan mode is not a security boundary.** It prevents accidents, not a determined or prompt-injected agent. agy's own `--mode plan` is unusable headless: it auto-denies every shell command, which ends the turn with an empty `SUCCESS`. So `--mode plan` (the default) is agy's normal mode plus deny rules passed through agy's official `--settings` flag. Those rules block agy's file-write tools (`write_file(/)`) and common mutating commands by prefix (`rm`, `mv`, `git commit`, `sed -i`, …). Shell redirects such as `echo x > file` and interpreters (`python3 -c`, `bash -c`) are **not** blocked; agy's `--sandbox` doesn't block them either (tested). For untrusted tasks or repos, run in a scratch checkout.
+- **`--mode edit` is off by default.** Because `Bash(agy-run *)` is allow-listed, an edit-mode call would let Gemini change files without any Claude permission prompt. You enable it yourself with `"allow_edit_mode": true` in `config.json`.
 - `denied_actions` is checked. agy reports `SUCCESS` even when an auto-denied action ended the turn, so the wrapper turns "denied and no answer" into exit 7 and shows the denial count in the footer otherwise.
 - The `[agy · …]` footer is part of the subagent's text result. Claude Code has no API for custom per-agent metadata.
 - Plugin commands are always namespaced. `/agy` works only because the skill and the plugin share the name `agy`.
