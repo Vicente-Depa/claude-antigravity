@@ -1,0 +1,19 @@
+{
+  "name": "agy",
+  "displayName": "Antigravity",
+  "version": "0.1.0",
+  "description": "Gemini subagents via Google's Antigravity CLI (agy): gemini-hydrogen, gemini-neon and gemini-carbon subagents routed by task type, /agy chat, and your Claude Code skills inside Gemini.",
+  "author": {
+    "name": "Vicente-Depa",
+    "url": "https://github.com/Vicente-Depa"
+  },
+  "license": "MIT",
+  "keywords": [
+    "gemini",
+    "antigravity",
+    "agy",
+    "subagents"
+  ],
+  "homepage": "https://github.com/Vicente-Depa/claude-antigravity",
+  "repository": "https://github.com/Vicente-Depa/claude-antigravity"
+}

@@ -1,0 +1,20 @@
+[
+ {
+  "task": "search",
+  "q": "In one sentence: which file is the only one that invokes agy in this repo?",
+  "secs": 25.86556124687195,
+  "out": "[bin/agy-run](bin/agy-run) is the only file in this repository that invokes `agy`.\n\n---\n[agy \u00b7 gemini-4-hydrogen-low \u00b7 conv 1ebaf9ff-c623-4b43-bf7d-db44822c62f0 \u00b7 26s \u00b7 denied: none]\n"
+ },
+ {
+  "task": "review",
+  "q": "In one sentence: biggest risk in bin/agy-run's read-only mode?",
+  "secs": 14.144042730331421,
+  "out": "In [bin/agy-run](bin/agy-run#L16-L25), `--mode plan` only layers a prefix-based command denylist (`READONLY_DENY`) over `agy`'s default shell mode instead of enforcing a true read-only sandbox, so the agent can still arbitrarily modify or delete files via shell redirects (`>`), interpreters (`python3 -c`, `bash -c`), chained commands, or any unlisted mutating tool.\n\n---\n[agy \u00b7 gemini-4-neon-medium \u00b7 conv 29530b4b-fe84-41c7-975a-59aad7c87c00 \u00b7 14s \u00b7 denied: none]\n"
+ },
+ {
+  "task": "explain",
+  "q": "In one sentence: how does agy-run detect a timeout?",
+  "secs": 22.895681619644165,
+  "out": "`agy-run` ([agy-run](bin/agy-run)) detects a timeout by catching `subprocess.TimeoutExpired` after `timeout + 30` seconds (on top of passing `--print-timeout <timeout>s` to `agy`), checking for `\"print_timeout\"` in the `stream-json` result's `finished_reason` or `AGY_ERROR`'s `reason`, or matching `deadline_exceeded|print_timeout|timed? ?out` in failure text via `classify()`.\n\n---\n[agy \u00b7 gemini-4-neon-medium \u00b7 conv c21fe775-85ff-41c8-a9ac-5d56d4b7e580 \u00b7 23s \u00b7 denied: none]\n"
+ }
+]

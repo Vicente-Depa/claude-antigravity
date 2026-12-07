@@ -1,0 +1,8 @@
+{
+  "name": "antigravity",
+  "owner": { "name": "Vicente-Depa" },
+  "description": "Local marketplace for the agy (Antigravity) plugin.",
+  "plugins": [
+    { "name": "agy", "source": "./", "description": "Gemini subagents via Google's Antigravity CLI (agy)." }
+  ]
+}

@@ -1,0 +1,5 @@
+# local session memory and caches, never published
+.remember/
+__pycache__/
+*.pyc
+.DS_Store

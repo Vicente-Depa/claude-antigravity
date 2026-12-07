@@ -1,0 +1,11 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline tests (fake agy, no network)
+        run: bash tests/test_agy_run.sh
+      - name: Wrapper compiles
+        run: python3 -m py_compile bin/agy-run
