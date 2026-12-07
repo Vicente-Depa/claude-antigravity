@@ -68,13 +68,13 @@ def secret_paths(cfg, cwd):
 ESCAPE_SOCKETS = ("/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock", "/run/containerd/containerd.sock",
                   "/var/run/libvirt/libvirt-sock", "/run/snapd.socket")
 ESCAPE_DIRS = ("/run/user/{uid}", "/mnt/wsl/docker-desktop", "/mnt/wsl/docker-desktop-bind-mounts",
-               "/mnt/wslg/run/user/{uid}", "/tmp/.X11-unix")  # + display server: keystroke injection  # replaced by an empty private tmpfs
+               "/mnt/wslg/run/user/{uid}", "/tmp/.X11-unix", "/dev/shm")  # each replaced by an empty private tmpfs (X11 = keystroke injection)
 RO_MOUNT_PREFIXES = ("/mnt/", "/media/", "/run/media/")  # e.g. Windows drives under WSL: read-only, every mode
 SYSTEM_NET_FILES = ("/etc/resolv.conf", "/etc/hosts")  # WSL keeps resolv.conf under /mnt/wsl: never hide its mount
 AGY_CONFIG_NAMES = ("settings.json", "hooks.json", "mcp_config.json", "sidecars.json", "GEMINI.md", "AGENTS.md",
                     "config", "plugins", "skills", "agents", "rules", "workflows", "extensions")
 # user + mount + pid namespaces, private /proc: agy can't see other processes' environ or cmdline.
-UNSHARE = ["unshare", "-rmpf", "--mount-proc"]
+UNSHARE = ["unshare", "-rmipf", "--mount-proc"]  # + IPC namespace: no access to other processes' SysV IPC
 
 
 def isolate(cmd, cfg, mode, cwd, secrets):
