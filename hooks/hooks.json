@@ -1,0 +1,11 @@
+{
+  "description": "Gemini relay subagents may only run a single, well-formed agy-run call.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard_relay.py\"", "timeout": 10 }]
+      }
+    ]
+  }
+}

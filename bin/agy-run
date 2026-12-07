@@ -6,7 +6,7 @@ agent loop, and prints agy's answer verbatim plus a one-line footer.
 
 Never reads anything under ~/.gemini, never calls Google endpoints, one account only.
 """
-import argparse, json, os, re, shutil, subprocess, sys, time
+import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, time
 
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "claude-antigravity")
 CONF_PATH = os.path.join(CONF_DIR, "config.json")
@@ -23,6 +23,82 @@ READONLY_DENY = ["write_file(/)"] + ["command(%s)" % c for c in (
     "git restore", "git clean", "git stash", "git rebase", "git merge", "git apply", "git am",
     "git cherry-pick", "git revert", "git tag", "git branch -d", "git branch -D",
     "npm install", "npm i", "pnpm add", "yarn add", "pip install", "uv pip", "cargo install")]
+
+# Credential locations Gemini must never read, in any mode. `read_file(<path>)` deny rules hide the path
+# from agy's read tools AND its sandboxed shell (verified: `cat` reports "No such file"). Globs don't work,
+# so project secrets (.env, keys) are found by a bounded scan of the working directory instead.
+SECRET_PATHS = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.config/gh", "~/.docker",
+                "~/.kube", "~/.netrc", "~/.git-credentials", "~/.npmrc", "~/.pypirc", "~/.password-store",
+                "~/.local/share/keyrings", "~/.mozilla", "~/.config/google-chrome", "~/.config/chromium",
+                "~/.claude/.credentials.json", "~/.claude/projects"]
+SECRET_FILE = re.compile(r"^(\.env(\..+)?|.*\.(pem|key|p12|pfx|keystore|jks)|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|credentials(\.json)?|secrets?\..+|service[-_]account.*\.json)$")
+SECRET_FILE_OK = re.compile(r"^\.env\.(example|sample|template|dist)$|\.pub$")
+SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "dist", "build", "__pycache__", ".next", "target", ".cache"}
+
+
+# Env vars that look like credentials (or give access to credential agents) are not passed to agy:
+# Gemini's shell could print them with `env`. agy's own auth vars (GEMINI_*, GOOGLE_*, AGY_*) pass through.
+SECRET_ENV = re.compile(r"TOKEN|SECRET|PASS(WORD|WD)?|API_?KEY|ACCESS_KEY|PRIVATE|CREDENTIAL|COOKIE|AUTH|^DBUS_SESSION_BUS_ADDRESS$|^GPG_AGENT_INFO$", re.I)
+KEEP_ENV = re.compile(r"^(GEMINI_|GOOGLE_|AGY_)")
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if KEEP_ENV.match(k) or not SECRET_ENV.search(k)}
+
+
+def secret_paths(cfg, cwd):
+    """Real paths of configured credential locations plus secret-looking files under cwd."""
+    paths = [os.path.expanduser(x) for x in cfg.get("secret_paths", SECRET_PATHS)]
+    root = os.path.abspath(cwd or os.getcwd())
+    for dirpath, dirnames, filenames in os.walk(root):
+        depth = dirpath[len(root):].count(os.sep)
+        dirnames[:] = [] if depth >= 4 else [d for d in dirnames if d not in SKIP_DIRS]
+        paths += [os.path.join(dirpath, f) for f in filenames if SECRET_FILE.match(f) and not SECRET_FILE_OK.search(f)]
+        if len(paths) > 300:  # shortcut: bounded scan for huge trees; deeper secrets rely on agy's own protections
+            break
+    return sorted({os.path.realpath(x) for x in paths if os.path.lexists(x)})
+
+
+# user + mount + pid namespaces, private /proc: agy can't see other processes' environ or cmdline.
+UNSHARE = ["unshare", "-rmpf", "--mount-proc"]
+
+
+def isolate(cmd, cfg, mode, cwd, secrets):
+    """Run the unmodified agy inside a private mount namespace (util-linux `unshare`). agy's own deny rules
+    and --sandbox proved non-deterministic for shell commands (a `cat` of a denied file leaked 1 run in 3),
+    so this is the real boundary: secrets are hidden at the OS level in every mode, and in plan mode $HOME
+    and the project are read-only (only ~/.gemini, agy's own state, stays writable). Returns (cmd, isolated)."""
+    want = cfg.get("isolation", "auto")
+    if want == "off":
+        return cmd, False
+    ok = sys.platform.startswith("linux") and shutil.which("unshare") and \
+        subprocess.run(UNSHARE + ["true"], capture_output=True).returncode == 0
+    if not ok:
+        if want == "required":
+            raise Fail("usage", "isolation is required in %s but `unshare -rm` is not available here (Linux with user namespaces needed)." % CONF_PATH)
+        return cmd, False
+    home, q = os.path.expanduser("~"), shlex.quote
+    steps = []
+    if mode == "plan":
+        roots = [home] + ([os.path.realpath(cwd or os.getcwd())] if not os.path.realpath(cwd or os.getcwd()).startswith(home + os.sep) else [])
+        for r in roots:
+            steps += ["mount --bind %s %s" % (q(r), q(r)), "mount -o remount,bind,ro %s" % q(r)]
+        g = os.path.join(home, ".gemini")
+        if os.path.isdir(g):
+            steps += ["mount --bind %s %s" % (q(g), q(g)), "mount -o remount,bind,rw %s" % q(g)]
+    for p in secrets:
+        steps.append(("mount -t tmpfs -o ro,size=4k tmpfs %s" if os.path.isdir(p) else "mount --bind /dev/null %s") % q(p))
+    # re-enter cwd: a process keeps the pre-mount directory, which would stay writable
+    steps.append("cd %s" % q(os.path.realpath(cwd or os.getcwd())))
+    script = " && ".join(steps + ['exec "$@"'])
+    return UNSHARE + ["--", "sh", "-ec", script, "agy-run-isolated"] + cmd, True
+
+
+def is_secret(path, cfg):
+    real = os.path.realpath(path)
+    roots = [os.path.realpath(os.path.expanduser(x)) for x in cfg.get("secret_paths", SECRET_PATHS)]
+    return any(real == r or real.startswith(r + os.sep) for r in roots) or (SECRET_FILE.match(os.path.basename(real)) and not SECRET_FILE_OK.search(os.path.basename(real)))
+
 
 # Tiers = Gemini 4 families mapped to Claude's lineup (sources: antigravity.google/docs/models, The Batch,
 # quota reports): Hydrogen = cheap/fast (~Haiku), Neon = all-rounder and agy's default (~Sonnet),
@@ -55,7 +131,7 @@ def die(kind, msg):
 
 
 def find_agy():
-    agy = shutil.which(os.environ.get("AGY_BIN", "agy"))
+    agy = shutil.which("agy")
     if not agy:
         raise Fail("missing", "agy is not installed or not on PATH. Install the Antigravity CLI, sign in once by running `agy`, then run /agy:setup.")
     return agy
@@ -87,34 +163,41 @@ def log_usage(cfg, **rec):
         return
     rec["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     try:
-        os.makedirs(CONF_DIR, exist_ok=True)
+        os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
         with open(USAGE_PATH, "a") as f:
             f.write(json.dumps(rec) + "\n")
     except OSError:
         pass
 
 
-def run_agy(prompt, model, mode, resume, timeout, cwd, deny, extra_dirs=()):
+def run_agy(prompt, model, mode, resume, timeout, cwd, deny, extra_dirs=(), wrap=lambda c: (c, False)):
     """One headless agy turn. Prompt goes over stdin as stream-json, so it never hits argv quoting or ARG_MAX."""
     cmd = [find_agy(), "--input-format", "stream-json", "--output-format", "stream-json",
-           "--model", model, "--print-timeout", "%ds" % timeout]
-    if mode == "plan":
-        cmd += ["--settings", json.dumps({"permissions": {"deny": deny}})]
+           "--model", model, "--print-timeout", "%ds" % timeout, "--settings", json.dumps({"permissions": {"deny": deny}})]
     for d in extra_dirs:  # skill folders join agy's workspace so its sandboxed shell can run their scripts
         cmd += ["--add-dir", d]
     if resume:
         cmd += ["--conversation", resume]
     cmd += ["-p", ""]
+    cmd, isolated = wrap(cmd)
     msg = json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}) + "\n"
     t0 = time.time()
+    # Own process group, so a hung agy is killed together with its shells and local server.
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         cwd=cwd, start_new_session=True, env=clean_env())
     try:
-        p = subprocess.run(cmd, input=msg, capture_output=True, text=True, cwd=cwd, timeout=timeout + 30)
+        out, err = p.communicate(msg, timeout=timeout + 30)
     except subprocess.TimeoutExpired:
-        raise Fail("timeout", "timeout: agy did not finish within %ds (model %s). Raise this tier's `timeout` in %s." % (timeout, model, CONF_PATH))
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        e = Fail("timeout", "timeout: agy did not finish within %ds (model %s). Raise this tier's `timeout` in %s." % (timeout, model, CONF_PATH))
+        e.partial = partial_text(out)
+        raise e
+    p.stdout, p.stderr = out, err
     secs = time.time() - t0
 
     used_model, result = model, None
-    for line in p.stdout.splitlines():
+    for line in out.splitlines():
         try:
             ev = json.loads(line)
         except ValueError:
@@ -124,13 +207,26 @@ def run_agy(prompt, model, mode, resume, timeout, cwd, deny, extra_dirs=()):
         elif ev.get("event") == "result":
             result = ev["result"]
     agy_err = None
-    for line in p.stderr.splitlines():
+    for line in err.splitlines():
         if line.startswith("AGY_ERROR:"):
             try:
                 agy_err = json.loads(line[len("AGY_ERROR:"):])
             except ValueError:
                 agy_err = {"short_error": line}
-    return result, agy_err, used_model, secs, p
+    return result, agy_err, used_model, secs, p, isolated
+
+
+def partial_text(out):
+    """Answer text streamed before a timeout (agy's final result carries none in that case)."""
+    parts = []
+    for line in out.splitlines():
+        try:
+            su = json.loads(line).get("step_update") or {}
+        except ValueError:
+            continue
+        if su.get("step_type") == "agent_response" and su.get("text_delta"):
+            parts.append(su["text_delta"])
+    return "".join(parts).strip()
 
 
 def find_skill(name, cwd):
@@ -178,16 +274,20 @@ def relay(args, prompt, cfg):
     mode = args.mode or cfg.get("default_mode", "plan")
     if mode == "edit" and not cfg.get("allow_edit_mode", False):
         raise Fail("usage", "--mode edit is off: Gemini would change files without Claude's permission prompts. To allow it, set \"allow_edit_mode\": true in %s." % CONF_PATH)
-    deny = cfg.get("readonly_deny", READONLY_DENY)
+    secrets = secret_paths(cfg, args.cwd)
+    deny = ["read_file(%s)" % x for x in secrets] + ["write_file(%s)" % os.path.join(os.path.expanduser("~"), ".gemini")] + \
+        (cfg.get("readonly_deny", READONLY_DENY) if mode == "plan" else [])
 
     prompt, extra_dirs = with_skills(prompt, args.skill, args.cwd)
-    result, agy_err, used_model, secs, p = run_agy(prompt, model, mode, args.resume, timeout, args.cwd, deny, extra_dirs)
-    status, kind, msg = "ok", None, None
+    result, agy_err, used_model, secs, p, isolated = run_agy(prompt, model, mode, args.resume, timeout, args.cwd, deny, extra_dirs,
+                                                             wrap=lambda c: isolate(c, cfg, mode, args.cwd, secrets))
+    status, kind, msg, partial = "ok", None, None, ""
     conv = (result or {}).get("conversation_id") or args.resume or "?"
     if result is None:
         text = (agy_err or {}).get("short_error") or (p.stderr.strip().splitlines() or ["no output (exit %d)" % p.returncode])[-1]
         kind, msg = classify(text), "agy failed: " + text
     elif result.get("finished_reason") == "print_timeout" or (agy_err and agy_err.get("reason") == "print_timeout"):
+        partial = partial_text(p.stdout)
         kind, msg = "timeout", "timeout after %ds (model %s); partial turn kept in conv %s, continue it with --resume %s, or raise this tier's `timeout` in %s." % (timeout, used_model, conv, conv, CONF_PATH)
     elif result.get("status") != "SUCCESS" or agy_err:
         text = result.get("error") or (agy_err or {}).get("short_error") or "status " + str(result.get("status"))
@@ -200,12 +300,18 @@ def relay(args, prompt, cfg):
         kind, msg = "denied", "agy's turn ended after %d denied action(s) (%s) with no answer (conv %s). Rephrase the task, or use --mode edit if changes are intended." % (len(denied), names, conv)
     if kind:
         status = kind
-    log_usage(cfg, tier=tier, model=used_model, mode=mode, seconds=round(secs, 1), status=status)
+    u = (result or {}).get("usage") or {}
+    log_usage(cfg, tier=tier, model=used_model, mode=mode, seconds=round(secs, 1), status=status,
+              tokens_in=u.get("input_tokens", 0), tokens_out=u.get("output_tokens", 0),
+              tokens_thinking=u.get("thinking_tokens", 0), tokens_cached=u.get("cache_read_tokens", 0))
     if kind:
-        raise Fail(kind, msg)
+        e = Fail(kind, msg)
+        e.partial = partial if kind == "timeout" else ""
+        raise e
 
     d = "none" if not denied else "%d (%s)" % (len(denied), ", ".join(sorted({x.get("display_name") or x.get("action", "?") for x in denied})))
-    sys.stdout.write(answer.rstrip("\n") + "\n\n---\n[agy · %s · conv %s · %.0fs · denied: %s]\n" % (used_model, conv, secs, d))
+    iso = "" if isolated else " · isolation: off"
+    sys.stdout.write(answer.rstrip("\n") + "\n\n---\n[agy · %s · conv %s · %.0fs · denied: %s%s]\n" % (used_model, conv, secs, d, iso))
     return conv, tier
 
 
@@ -251,7 +357,7 @@ def chat(args, prompt, cfg):
     saved = state.get("tier") if state.get("tier") in cfg.get("tiers", {}) else None  # tiers may be renamed
     args.tier = args.tier or saved or cfg.get("task_types", TASK_TYPES).get("chat")
     conv, tier = relay(args, prompt, cfg)
-    os.makedirs(SESS_DIR, exist_ok=True)  # shortcut: one small file per Claude session, never pruned; add cleanup if it grows
+    os.makedirs(SESS_DIR, mode=0o700, exist_ok=True)  # shortcut: one small file per Claude session, never pruned; add cleanup if it grows
     with open(path, "w") as f:
         json.dump({"conv": conv, "tier": tier}, f)
 
@@ -274,8 +380,11 @@ def setup(args):
         for name, (prefs, tmo, analog) in TIER_PREFS.items():
             m = next((m for m in prefs if m in models), None) or next((m for m in models if m.startswith("gemini-")), models[0])
             tiers[name] = {"model": m, "timeout": tmo, "claude_analog": analog}
-        cfg = {"tiers": tiers, "task_types": TASK_TYPES, "default_tier": "hydrogen", "default_mode": "plan", "allow_edit_mode": False, "usage_log": True, "readonly_deny": READONLY_DENY}
-        os.makedirs(CONF_DIR, exist_ok=True)
+        if os.path.exists(CONF_PATH):
+            shutil.copy2(CONF_PATH, CONF_PATH + ".bak")
+            print("config: previous config saved to %s.bak" % CONF_PATH)
+        cfg = {"tiers": tiers, "task_types": TASK_TYPES, "secret_paths": SECRET_PATHS, "default_tier": "hydrogen", "default_mode": "plan", "allow_edit_mode": False, "isolation": "auto", "usage_log": True, "readonly_deny": READONLY_DENY}
+        os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
         with open(CONF_PATH, "w") as f:
             json.dump(cfg, f, indent=2)
         print("config: wrote %s" % CONF_PATH)
@@ -308,6 +417,17 @@ def status(args):
             lines = f.readlines()
     except FileNotFoundError:
         lines = []
+    totals = {}
+    for l in lines:
+        try:
+            r = json.loads(l)
+        except ValueError:
+            continue
+        t = totals.setdefault(r.get("tier"), [0, 0, 0, 0.0])
+        t[0] += 1; t[1] += r.get("tokens_in", 0); t[2] += r.get("tokens_out", 0) + r.get("tokens_thinking", 0); t[3] += r.get("seconds", 0)
+    print("totals per tier (calls, Gemini tokens in / out incl. thinking, time):")
+    for tier, (n, ti, to, sec) in sorted(totals.items(), key=lambda x: str(x[0])):
+        print("  %-9s %5d calls  %10d in  %9d out  %7.0fs" % (tier, n, ti, to, sec))
     print("recent usage (%d calls logged, last 10):" % len(lines))
     for l in lines[-10:]:
         try:
@@ -340,7 +460,12 @@ def main():
             return status(args)
         if args.cwd and not os.path.isdir(args.cwd):
             raise Fail("usage", "--cwd %s is not a directory" % args.cwd)
+        where = os.path.realpath(args.cwd or os.getcwd())
+        if os.path.realpath(os.path.expanduser("~")).startswith(where.rstrip(os.sep) + os.sep) or where == os.path.realpath(os.path.expanduser("~")):
+            raise Fail("usage", "refusing to run Gemini in %s: it would expose your whole home directory. Use a project folder." % where)
         if args.prompt_file:
+            if is_secret(args.prompt_file, load_config()):
+                raise Fail("usage", "refusing --prompt-file %s: it is or lives in a credential location." % args.prompt_file)
             with open(args.prompt_file) as f:
                 prompt = f.read()
         else:
@@ -354,6 +479,8 @@ def main():
             raise Fail("usage", "empty task")
         relay(args, prompt, cfg)
     except Fail as e:
+        if getattr(e, "partial", ""):
+            print(e.partial + "\n\n---")
         die(e.kind, str(e))
     except OSError as e:
         die("error", str(e))

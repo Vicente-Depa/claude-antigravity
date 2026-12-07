@@ -62,7 +62,27 @@ agy-run [--task TYPE | --tier NAME] [--skill NAME]... [--mode plan|edit] [--resu
 agy-run --setup [--force] | --status
 ```
 
-Errors are a single stdout line, `agy-run: error: …`, with a non-zero exit code: 3 = agy missing, 4 = not signed in, 5 = quota, 6 = timeout, 7 = denied action ended the turn with no answer, 2 = usage/config, 1 = other. The usage log (`usage.jsonl`) records timestamp, tier, model, mode, seconds and status, and never prompt contents.
+Errors are a single stdout line (after any partial answer, on timeout), `agy-run: error: …`, with a non-zero exit code: 3 = agy missing, 4 = not signed in, 5 = quota, 6 = timeout, 7 = denied action ended the turn with no answer, 2 = usage/config, 1 = other. The usage log (`usage.jsonl`) records timestamp, tier, model, mode, seconds and status, and never prompt contents.
+
+## Security model
+
+Gemini runs an agent with a shell on your machine and reads untrusted repo content, so a prompt-injected file could try to make it read your credentials and send them out. Tested facts that shaped the design:
+
+- **agy's own controls are not a boundary.** `read_file(...)` deny rules and `--sandbox` blocked a shell `cat` of a denied file in some runs and not others (it leaked 1 run in 3). agy's shell **has network access** (`curl` reached google.com in 3 of 3 runs).
+- So `agy-run` starts the unmodified `agy` inside a **private mount namespace** (util-linux `unshare -rm`, no root):
+  - **Every mode:** credential locations are hidden at the OS level. That covers `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker`, `~/.kube`, `~/.netrc`, browser profiles, `~/.claude/.credentials.json`, `~/.claude/projects` and more (`secret_paths` in the config). Secret-looking files in the project are hidden too: `.env*` except `.env.example`, `*.pem`, `*.key`, `id_*`, `credentials.json`.
+  - **Plan mode (default):** `$HOME` and the project are mounted **read-only**. Only `~/.gemini`, agy's own state, stays writable.
+  - agy gets its **own process namespace** with a private `/proc`, so it can't read other processes' environment or command lines.
+  - The footer says `isolation: off` when this isn't available (macOS, containers without user namespaces). Set `"isolation": "required"` to refuse to run without it.
+- **Clean environment:** variables that look like credentials (`*TOKEN*`, `*API_KEY*`, `*SECRET*`, `*PASSWORD*`, `*AUTH*`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, …) are not passed to agy, so `env` shows nothing useful and the ssh-agent and keyring aren't reachable. agy's own `GEMINI_*`, `GOOGLE_*` and `AGY_*` pass through. If your agy keeps its login in the OS keyring and stops authenticating, that's the cause.
+- **No home-wide runs:** `--cwd` refuses your home directory and its ancestors, such as `/`.
+- **`~/.gemini` must stay writable** (agy writes logs there and refreshes its token; tested), so a shell inside agy could still plant agy config there. Its file tools are denied writes there, but the real fix is agy's built-in protection: keep agy updated.
+- agy's deny rules are still passed as a second layer: `read_file` for secrets, plus write and command rules in plan mode.
+- **Edit mode is opt-in** (`"allow_edit_mode": true`), because the `Bash(agy-run *)` allow rule means no Claude permission prompt for those changes.
+- **Relay subagents are fenced.** A plugin `PreToolUse` hook lets the `gemini-*` subagents run only one well-formed `agy-run` heredoc. If Gemini's answer injects a second command, it's denied. A task whose text repeats the heredoc delimiter is also denied, since that would end the heredoc early and run the rest as shell.
+- `--prompt-file` refuses credential paths, so the allow rule can't be used to ship a key to Gemini.
+
+What stays open: network. Anything Gemini *can* read (the project, minus hidden secrets) may leave the machine, through Google or through the shell. Run it only on code you're fine sending to Google. Keep agy updated (`agy update`): 1.5.24 fixed built-in protections for `.env`, `.git` and `~/.gemini`.
 
 ## Terms of service rules (Antigravity Additional Terms §6)
 
@@ -93,20 +113,20 @@ Limits: only the skill's text, scripts and references carry over. Plugins whose 
 
 ## Known limits
 
-- **Plan mode is not a security boundary.** It prevents accidents, not a determined or prompt-injected agent. agy's own `--mode plan` is unusable headless: it auto-denies every shell command, which ends the turn with an empty `SUCCESS`. So `--mode plan` (the default) is agy's normal mode plus deny rules passed through agy's official `--settings` flag. Those rules block agy's file-write tools (`write_file(/)`) and common mutating commands by prefix (`rm`, `mv`, `git commit`, `sed -i`, …). Shell redirects such as `echo x > file` and interpreters (`python3 -c`, `bash -c`) are **not** blocked; agy's `--sandbox` doesn't block them either (tested). For untrusted tasks or repos, run in a scratch checkout.
 - **`--mode edit` is off by default.** Because `Bash(agy-run *)` is allow-listed, an edit-mode call would let Gemini change files without any Claude permission prompt. You enable it yourself with `"allow_edit_mode": true` in `config.json`.
 - `denied_actions` is checked. agy reports `SUCCESS` even when an auto-denied action ended the turn, so the wrapper turns "denied and no answer" into exit 7 and shows the denial count in the footer otherwise.
 - The `[agy · …]` footer is part of the subagent's text result. Claude Code has no API for custom per-agent metadata.
 - Plugin commands are always namespaced. `/agy` works only because the skill and the plugin share the name `agy`.
 - **Model codenames change.** The Gemini 4 names (Hydrogen, Neon, Carbon) come from `agy models` today. When Google renames or retires a model, run `/agy:setup --force` or edit `config.json`; no code change is needed.
 - **Code leaves your machine.** Whatever Gemini reads in the working directory goes to Google under your agy account. Decide per repo, especially team or client code.
+- `/agy:setup --force` saves the previous config as `config.json.bak` before regenerating it.
 - Concurrency: 4 simultaneous `agy -p` processes ran without port, log or conversation clashes in testing, so there is no lock or queue. Quota is still per account.
 - Tested with agy 1.5.19 and Claude Code 2.1.337 on Linux (WSL2).
 
 ## Development
 
 ```
-bash tests/test_agy_run.sh      # offline: a fake agy covers success, missing, timeout, denied, quota, auth, /agy threads, --task, --skill
+bash tests/test_agy_run.sh      # offline: a fake agy covers errors, /agy threads, --task, --skill, isolation, env scrub, the relay hook
 claude plugin validate .
 demo/record.sh                  # re-record demo/run.json (real agy calls)
 python3 demo/make_gif.py        # re-render demo/demo.gif (needs Pillow)
