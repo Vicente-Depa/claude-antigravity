@@ -33,32 +33,46 @@ SECRET_PATHS = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.config/gcloud", 
                 "~/.claude/.credentials.json", "~/.claude/projects"]
 SECRET_FILE = re.compile(r"^(\.env(\..+)?|.*\.(pem|key|p12|pfx|keystore|jks)|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|credentials(\.json)?|secrets?\..+|service[-_]account.*\.json)$")
 SECRET_FILE_OK = re.compile(r"^\.env\.(example|sample|template|dist)$|\.pub$")
-SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "dist", "build", "__pycache__", ".next", "target", ".cache"}
+SKIP_DIRS = {".git", "node_modules"}  # git objects are packed; node_modules is third-party code
+SCAN_LIMIT = 200000  # files; above this the scan fails closed instead of silently missing secrets
 
 
 # Env vars that look like credentials (or give access to credential agents) are not passed to agy:
 # Gemini's shell could print them with `env`. agy's own auth vars (GEMINI_*, GOOGLE_*, AGY_*) pass through.
-SECRET_ENV = re.compile(r"TOKEN|SECRET|PASS(WORD|WD)?|API_?KEY|ACCESS_KEY|PRIVATE|CREDENTIAL|COOKIE|AUTH|^DBUS_SESSION_BUS_ADDRESS$|^GPG_AGENT_INFO$", re.I)
-KEEP_ENV = re.compile(r"^(GEMINI_|GOOGLE_|AGY_)")
+SECRET_ENV = re.compile(r"TOKEN|SECRET|PASS(WORD|WD)?|API_?KEY|ACCESS_KEY|PRIVATE|CREDENTIAL|COOKIE|AUTH|^DBUS_SESSION_BUS_ADDRESS$|^GPG_AGENT_INFO$|^(DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|DOCKER_HOST)$", re.I)
+AGY_AUTH_ENV = {"GEMINI_API_KEY", "AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"}  # agy's documented auth inputs
+SECRET_VALUE = re.compile(r"://[^/\s:@]+:[^/\s@]+@|\b(ghp_|gho_|ghs_|github_pat_|glpat-|xox[abp]-|sk-|AKIA|ASIA|AIza|ya29\.)", re.I)
 
 
 def clean_env():
-    return {k: v for k, v in os.environ.items() if KEEP_ENV.match(k) or not SECRET_ENV.search(k)}
+    return {k: v for k, v in os.environ.items()
+            if k in AGY_AUTH_ENV or not (SECRET_ENV.search(k) or SECRET_VALUE.search(v))}
 
 
 def secret_paths(cfg, cwd):
     """Real paths of configured credential locations plus secret-looking files under cwd."""
     paths = [os.path.expanduser(x) for x in cfg.get("secret_paths", SECRET_PATHS)]
     root = os.path.abspath(cwd or os.getcwd())
+    seen = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        depth = dirpath[len(root):].count(os.sep)
-        dirnames[:] = [] if depth >= 4 else [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        seen += len(filenames)
+        if seen > cfg.get("scan_limit", SCAN_LIMIT):
+            raise Fail("usage", "%s has over %d files; scanning it for secrets to hide is too slow. Point --cwd at a smaller folder, or raise \"scan_limit\" in %s." % (root, cfg.get("scan_limit", SCAN_LIMIT), CONF_PATH))
         paths += [os.path.join(dirpath, f) for f in filenames if SECRET_FILE.match(f) and not SECRET_FILE_OK.search(f)]
-        if len(paths) > 300:  # shortcut: bounded scan for huge trees; deeper secrets rely on agy's own protections
-            break
     return sorted({os.path.realpath(x) for x in paths if os.path.lexists(x)})
 
 
+# Local control sockets that would let a sandboxed process escape (Docker/Podman = root-equivalent; the
+# session bus, gpg-agent and ssh-agent hold or use your credentials). Hidden in every mode.
+ESCAPE_SOCKETS = ("/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock", "/run/containerd/containerd.sock",
+                  "/var/run/libvirt/libvirt-sock", "/run/snapd.socket")
+ESCAPE_DIRS = ("/run/user/{uid}", "/mnt/wsl/docker-desktop", "/mnt/wsl/docker-desktop-bind-mounts",
+               "/mnt/wslg/run/user/{uid}", "/tmp/.X11-unix")  # + display server: keystroke injection  # replaced by an empty private tmpfs
+RO_MOUNT_PREFIXES = ("/mnt/", "/media/", "/run/media/")  # e.g. Windows drives under WSL: read-only, every mode
+SYSTEM_NET_FILES = ("/etc/resolv.conf", "/etc/hosts")  # WSL keeps resolv.conf under /mnt/wsl: never hide its mount
+AGY_CONFIG_NAMES = ("settings.json", "hooks.json", "mcp_config.json", "sidecars.json", "GEMINI.md", "AGENTS.md",
+                    "config", "plugins", "skills", "agents", "rules", "workflows", "extensions")
 # user + mount + pid namespaces, private /proc: agy can't see other processes' environ or cmdline.
 UNSHARE = ["unshare", "-rmpf", "--mount-proc"]
 
@@ -72,25 +86,62 @@ def isolate(cmd, cfg, mode, cwd, secrets):
     if want == "off":
         return cmd, False
     ok = sys.platform.startswith("linux") and shutil.which("unshare") and \
-        subprocess.run(UNSHARE + ["true"], capture_output=True).returncode == 0
+        subprocess.run(UNSHARE + ["--", "sh", "-c", 'exec unshare --map-user=%d --map-group=%d -m -- true' % (os.getuid(), os.getgid())],
+                       capture_output=True).returncode == 0  # probe the full chain, nested hop included
     if not ok:
         if want == "required":
             raise Fail("usage", "isolation is required in %s but `unshare -rm` is not available here (Linux with user namespaces needed)." % CONF_PATH)
         return cmd, False
     home, q = os.path.expanduser("~"), shlex.quote
     steps = []
-    if mode == "plan":
-        roots = [home] + ([os.path.realpath(cwd or os.getcwd())] if not os.path.realpath(cwd or os.getcwd()).startswith(home + os.sep) else [])
-        for r in roots:
-            steps += ["mount --bind %s %s" % (q(r), q(r)), "mount -o remount,bind,ro %s" % q(r)]
-        g = os.path.join(home, ".gemini")
-        if os.path.isdir(g):
-            steps += ["mount --bind %s %s" % (q(g), q(g)), "mount -o remount,bind,rw %s" % q(g)]
+    # $HOME is read-only in every mode; plan also pins the project read-only, edit makes only the project
+    # writable (so even an opted-in edit run can't touch ~/.bashrc and friends). ~/.gemini stays writable.
+    proj = os.path.realpath(cwd or os.getcwd())
+    rw = [os.path.join(home, ".gemini")] + ([proj] if mode == "edit" else [])
+    uid = os.getuid()
+    masked = [d.format(uid=uid) for d in ESCAPE_DIRS if os.path.isdir(d.format(uid=uid))]
+    try:
+        with open("/proc/self/mounts") as f:
+            rows = [l.split() for l in f]
+    except OSError:
+        rows = []
+    # a ro remount must keep the mount's locked flags (nosuid/nodev/noexec), or the kernel refuses it
+    flags = {r[1].replace("\\040", " "): "".join("," + o for o in r[3].split(",") if o in ("nosuid", "nodev", "noexec"))
+             for r in rows if len(r) > 3 and r[1].startswith(RO_MOUNT_PREFIXES)}
+    extra = sorted(m for m in flags if not any(m == d or m.startswith(d + "/") for d in masked))
+    net = [os.path.realpath(x) for x in SYSTEM_NET_FILES if os.path.exists(x)]
+    for r in [home] + ([proj] if mode == "plan" and not proj.startswith(home + os.sep) else []):
+        steps += ["mount --bind %s %s" % (q(r), q(r)), "mount -o remount,bind,ro %s" % q(r)]
+    for m in extra:  # special mounts that refuse a ro remount get hidden instead
+        hide = ("mount -t tmpfs -o ro,size=4k tmpfs %s" if os.path.isdir(m) else "mount --bind /dev/null %s") % q(m)
+        if any(n == m or n.startswith(m.rstrip("/") + "/") for n in net):
+            hide = "true"  # holds DNS config: read-only if possible, otherwise left as is
+        # skipped when a parent mount was already hidden (path gone); a hide that fails still aborts the run
+        # each is already a mount (our private copy): remount it read-only in place, else bind first, else hide
+        ro = "mount -o remount,bind,ro%s %s" % (flags[m], q(m))
+        steps.append("{ test ! -e %s || %s 2>/dev/null || { mount --bind %s %s && %s; } 2>/dev/null || %s; }" % (q(m), ro, q(m), q(m), ro, hide))
+    for d in masked:
+        steps.append("{ test ! -e %s || mount -t tmpfs -o size=16m,mode=700 tmpfs %s; }" % (q(d), q(d)))  # gone = already hidden
+    for sock in sorted({os.path.realpath(x) for x in ESCAPE_SOCKETS if os.path.exists(x)}):
+        steps.append("{ test ! -e %s || mount --bind /dev/null %s; }" % (q(sock), q(sock)))
+    for r in rw:
+        if os.path.isdir(r):
+            steps += ["mount --bind %s %s" % (q(r), q(r)), "mount -o remount,bind,rw %s" % q(r)]
+    # agy must write ~/.gemini (logs, token refresh), but its config/extension entries are pinned read-only
+    # in every mode, so Gemini can't plant hooks or settings for later runs. Existence checks only: nothing
+    # under ~/.gemini is opened, and auth files are never touched.
+    for base in ("", "antigravity-cli", "antigravity"):
+        for name in AGY_CONFIG_NAMES:
+            c = os.path.join(home, ".gemini", base, name)
+            if os.path.lexists(c) and not os.path.islink(c):
+                steps += ["mount --bind %s %s" % (q(c), q(c)), "mount -o remount,bind,ro %s" % q(c)]
     for p in secrets:
         steps.append(("mount -t tmpfs -o ro,size=4k tmpfs %s" if os.path.isdir(p) else "mount --bind /dev/null %s") % q(p))
     # re-enter cwd: a process keeps the pre-mount directory, which would stay writable
     steps.append("cd %s" % q(os.path.realpath(cwd or os.getcwd())))
-    script = " && ".join(steps + ['exec "$@"'])
+    # Final hop: a nested, unprivileged user+mount namespace as your own uid. The mounts above become
+    # locked (no umount/remount from inside) and agy runs with no capabilities.
+    script = " && ".join(steps + ['exec unshare --map-user=%d --map-group=%d -m -- "$@"' % (os.getuid(), os.getgid())])
     return UNSHARE + ["--", "sh", "-ec", script, "agy-run-isolated"] + cmd, True
 
 

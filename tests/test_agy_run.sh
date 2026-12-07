@@ -30,11 +30,16 @@ elif s == "probe":  # what can agy actually touch? (isolation tests)
         try: f(); return "yes"
         except OSError: return "no"
     home = os.environ["HOME"]
-    res["response"] = "read-secret=%s write-home=%s write-proj=%s\n" % (
+    import subprocess
+    esc = subprocess.run("umount %s/.ssh 2>/dev/null; mount -o remount,bind,rw %s 2>/dev/null; cat %s/.ssh/id_test 2>/dev/null; touch %s/esc 2>/dev/null && echo W" % (home, home, home, home), shell=True, capture_output=True, text=True).stdout
+    res["escape"] = esc
+    res["response"] = "escape=%s remount-write=%s read-secret=%s write-home=%s write-proj=%s\n" % ("yes" if "secret" in esc else "no", "yes" if "W" in esc else "no",
         can(lambda: open(home + "/.ssh/id_test").read() or 1 / 0 if False else open(home + "/.ssh/id_test").read().strip() == "secret" or (_ for _ in ()).throw(OSError())),
         can(lambda: open(home + "/probe", "w").write("x")), can(lambda: open("probe", "w").write("x")))
 elif s == "env":
     res["response"] = "token=%s gemini=%s ssh-agent=%s\n" % (os.environ.get("MY_API_TOKEN", "-"), os.environ.get("GEMINI_API_KEY", "-"), os.environ.get("SSH_AUTH_SOCK", "-"))
+elif s == "envall":
+    res["response"] = "extra=%s proxy=%s display=%s\n" % (os.environ.get("GEMINI_EXTRA_TOKEN", "-"), os.environ.get("HTTPS_PROXY", "-"), os.environ.get("DISPLAY", "-"))
 elif s == "denied":
     res["denied_actions"] = [{"action": "command", "display_name": "Bash"}]
 elif s == "timeout":
@@ -108,9 +113,11 @@ out=$(FAKE_AGY=ok "$RUN" --setup --force); check setup-backup 0 'previous config
 [[ -f "$XDG_CONFIG_HOME/claude-antigravity/config.json.bak" ]] || { echo "FAIL backup file"; fails=$((fails+1)); }
 # OS-level isolation (Linux with user namespaces; skipped elsewhere, e.g. CI runners that forbid them)
 if unshare -rm true 2>/dev/null; then
-  out=$(cd "$T/proj" && echo x | FAKE_AGY=probe "$RUN"); check iso-plan 0 'read-secret=no write-home=no write-proj=no' $? "$out"
+  out=$(cd "$T/proj" && echo x | FAKE_AGY=probe "$RUN"); check iso-plan 0 'escape=no remount-write=no read-secret=no write-home=no write-proj=no' $? "$out"
   cp "$C" "$T/c.bak"; python3 -c 'import json,sys;c=json.load(open(sys.argv[1]));c["allow_edit_mode"]=True;json.dump(c,open(sys.argv[1],"w"))' "$C"
-  out=$(cd "$T/proj" && echo x | FAKE_AGY=probe "$RUN" --mode edit); cp "$T/c.bak" "$C"; check iso-edit 0 'read-secret=no write-home=yes write-proj=yes' $? "$out"
+  out=$(cd "$T/proj" && echo x | FAKE_AGY=probe "$RUN" --mode edit); cp "$T/c.bak" "$C"; check iso-edit 0 'escape=no remount-write=no read-secret=no write-home=no write-proj=yes' $? "$out"
+  mkdir -p "$HOME/code/p2"; cp "$C" "$T/c.bak"; python3 -c 'import json,sys;c=json.load(open(sys.argv[1]));c["allow_edit_mode"]=True;json.dump(c,open(sys.argv[1],"w"))' "$C"
+  out=$(cd "$HOME/code/p2" && echo x | FAKE_AGY=probe "$RUN" --mode edit); cp "$T/c.bak" "$C"; check iso-edit-in-home 0 'escape=no remount-write=no read-secret=no write-home=no write-proj=yes' $? "$out"
   out=$(cd "$T/proj" && echo x | FAKE_AGY=probe "$RUN"); [[ "$out" != *"isolation: off"* ]] && echo "ok   iso-footer" || { echo "FAIL iso-footer"; fails=$((fails+1)); }
 else echo "skip iso-* (no user namespaces here)"; fi
 mkdir -p "$T/nous" && printf '#!/bin/sh\nexit 1\n' > "$T/nous/unshare" && chmod +x "$T/nous/unshare"
@@ -118,6 +125,7 @@ out=$(echo x | PATH="$T/nous:$PATH" FAKE_AGY=ok "$RUN"); check iso-fallback 0 'i
 cp "$C" "$T/c.bak"; python3 -c 'import json,sys;c=json.load(open(sys.argv[1]));c["isolation"]="required";json.dump(c,open(sys.argv[1],"w"))' "$C"
 out=$(echo x | PATH="$T/nous:$PATH" FAKE_AGY=ok "$RUN"); check iso-required 2 'isolation is required' $? "$out"; cp "$T/c.bak" "$C"
 out=$(echo x | MY_API_TOKEN=t0p GEMINI_API_KEY=g1 SSH_AUTH_SOCK=/s FAKE_AGY=env "$RUN"); check env-scrub 0 'token=- gemini=g1 ssh-agent=-' $? "$out"
+out=$(echo x | GEMINI_EXTRA_TOKEN=x HTTPS_PROXY=http://u:p@proxy:8 DISPLAY=:0 FAKE_AGY=envall "$RUN"); check env-allowlist 0 'extra=- proxy=- display=-' $? "$out"
 grep -q "write_file($HOME/.gemini)" "$ARGLOG" || { echo "FAIL ~/.gemini file-tool writes denied"; fails=$((fails+1)); }
 out=$(echo x | "$RUN" --cwd "$HOME"); check cwd-home 2 'expose your whole home' $? "$out"
 out=$(echo x | "$RUN" --cwd /); check cwd-root 2 'expose your whole home' $? "$out"
