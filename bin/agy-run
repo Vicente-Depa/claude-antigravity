@@ -256,6 +256,12 @@ def run_agy(prompt, model, mode, resume, timeout, cwd, deny, extra_dirs=(), wrap
         cmd += ["--conversation", resume]
     cmd += ["-p", ""]
     cmd, isolated = wrap(cmd)
+    if isolated and "write_file(/)" in deny:
+        # Verified with agy 1.5.19: inside the locked mounts agy's own sandbox server can't apply a root-wide
+        # write deny and crashes, breaking every shell command. The OS mounts already make $HOME and the
+        # project read-only in plan mode, so the rule is only kept when isolation is off.
+        i = cmd.index("--settings") + 1
+        cmd[i] = json.dumps({"permissions": {"deny": [d for d in deny if d != "write_file(/)"]}})
     msg = json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}) + "\n"
     t0 = time.time()
     # Own process group, so a hung agy is killed together with its shells and local server.

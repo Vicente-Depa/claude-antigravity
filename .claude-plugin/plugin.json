@@ -1,7 +1,7 @@
 {
   "name": "agy",
   "displayName": "Antigravity",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Gemini subagents via Google's Antigravity CLI (agy): gemini-hydrogen, gemini-neon and gemini-carbon subagents routed by task type, /agy chat, and your Claude Code skills inside Gemini.",
   "author": {
     "name": "Vicente-Depa",
