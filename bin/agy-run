@@ -30,7 +30,7 @@ READONLY_DENY = ["write_file(/)"] + ["command(%s)" % c for c in (
 SECRET_PATHS = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.config/gh", "~/.docker",
                 "~/.kube", "~/.netrc", "~/.git-credentials", "~/.npmrc", "~/.pypirc", "~/.password-store",
                 "~/.local/share/keyrings", "~/.mozilla", "~/.config/google-chrome", "~/.config/chromium",
-                "~/.claude/.credentials.json", "~/.claude/projects"]
+                "~/.claude/.credentials.json", "~/.claude/projects", "~/.Xauthority", "~/.ICEauthority"]
 SECRET_FILE = re.compile(r"^(\.env(\..+)?|.*\.(pem|key|p12|pfx|keystore|jks)|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|credentials(\.json)?|secrets?\..+|service[-_]account.*\.json)$")
 SECRET_FILE_OK = re.compile(r"^\.env\.(example|sample|template|dist)$|\.pub$")
 SKIP_DIRS = {".git", "node_modules"}  # git objects are packed; node_modules is third-party code
@@ -106,7 +106,9 @@ def isolate(cmd, cfg, mode, cwd, secrets):
     except OSError:
         rows = []
     # a ro remount must keep the mount's locked flags (nosuid/nodev/noexec), or the kernel refuses it
-    flags = {r[1].replace("\\040", " "): "".join("," + o for o in r[3].split(",") if o in ("nosuid", "nodev", "noexec"))
+    unesc = lambda p: re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), p)
+    keep = ("nosuid", "nodev", "noexec", "noatime", "relatime", "strictatime", "nodiratime")
+    flags = {unesc(r[1]): "".join("," + o for o in r[3].split(",") if o in keep)
              for r in rows if len(r) > 3 and r[1].startswith(RO_MOUNT_PREFIXES)}
     extra = sorted(m for m in flags if not any(m == d or m.startswith(d + "/") for d in masked))
     net = [os.path.realpath(x) for x in SYSTEM_NET_FILES if os.path.exists(x)]
@@ -115,11 +117,13 @@ def isolate(cmd, cfg, mode, cwd, secrets):
     for m in extra:  # special mounts that refuse a ro remount get hidden instead
         hide = ("mount -t tmpfs -o ro,size=4k tmpfs %s" if os.path.isdir(m) else "mount --bind /dev/null %s") % q(m)
         if any(n == m or n.startswith(m.rstrip("/") + "/") for n in net):
-            hide = "true"  # holds DNS config: read-only if possible, otherwise left as is
+            hide = "{ echo %s >&2; false; }" % q("agy-run: cannot make %s read-only (it holds DNS config); refusing to run" % m)
         # skipped when a parent mount was already hidden (path gone); a hide that fails still aborts the run
         # each is already a mount (our private copy): remount it read-only in place, else bind first, else hide
         ro = "mount -o remount,bind,ro%s %s" % (flags[m], q(m))
-        steps.append("{ test ! -e %s || %s 2>/dev/null || { mount --bind %s %s && %s; } 2>/dev/null || %s; }" % (q(m), ro, q(m), q(m), ro, hide))
+        under = any(m.startswith(o.rstrip("/") + "/") for o in extra if o != m)
+        guard = "test ! -e %s || " % q(m) if under else ""
+        steps.append("{ %s%s 2>/dev/null || { mount --bind %s %s && %s; } 2>/dev/null || %s; }" % (guard, ro, q(m), q(m), ro, hide))
     for d in masked:
         steps.append("{ test ! -e %s || mount -t tmpfs -o size=16m,mode=700 tmpfs %s; }" % (q(d), q(d)))  # gone = already hidden
     for sock in sorted({os.path.realpath(x) for x in ESCAPE_SOCKETS if os.path.exists(x)}):
