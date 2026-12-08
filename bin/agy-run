@@ -71,10 +71,17 @@ ESCAPE_DIRS = ("/run/user/{uid}", "/mnt/wsl/docker-desktop", "/mnt/wsl/docker-de
                "/mnt/wslg/run/user/{uid}", "/tmp/.X11-unix", "/dev/shm")  # each replaced by an empty private tmpfs (X11 = keystroke injection)
 RO_MOUNT_PREFIXES = ("/mnt/", "/media/", "/run/media/")  # e.g. Windows drives under WSL: read-only, every mode
 SYSTEM_NET_FILES = ("/etc/resolv.conf", "/etc/hosts")  # WSL keeps resolv.conf under /mnt/wsl: never hide its mount
-AGY_CONFIG_NAMES = ("settings.json", "hooks.json", "mcp_config.json", "sidecars.json", "GEMINI.md", "AGENTS.md",
+AGY_CONFIG_NAMES = (".env", "settings.json", "hooks.json", "mcp_config.json", "sidecars.json", "GEMINI.md", "AGENTS.md",
                     "config", "plugins", "skills", "agents", "rules", "workflows", "extensions")
 # user + mount + pid namespaces, private /proc: agy can't see other processes' environ or cmdline.
 UNSHARE = ["unshare", "-rmipf", "--mount-proc"]  # + IPC namespace: no access to other processes' SysV IPC
+
+
+def agy_config_entries():
+    """agy config/extension entries that exist now. Existence checks only: nothing under ~/.gemini is opened."""
+    home = os.path.expanduser("~")
+    return {os.path.join(home, ".gemini", b, n) for b in ("", "antigravity-cli", "antigravity") for n in AGY_CONFIG_NAMES
+            if os.path.lexists(os.path.join(home, ".gemini", b, n))}
 
 
 def isolate(cmd, cfg, mode, cwd, secrets):
@@ -134,11 +141,10 @@ def isolate(cmd, cfg, mode, cwd, secrets):
     # agy must write ~/.gemini (logs, token refresh), but its config/extension entries are pinned read-only
     # in every mode, so Gemini can't plant hooks or settings for later runs. Existence checks only: nothing
     # under ~/.gemini is opened, and auth files are never touched.
-    for base in ("", "antigravity-cli", "antigravity"):
-        for name in AGY_CONFIG_NAMES:
-            c = os.path.join(home, ".gemini", base, name)
-            if os.path.lexists(c) and not os.path.islink(c):
-                steps += ["mount --bind %s %s" % (q(c), q(c)), "mount -o remount,bind,ro %s" % q(c)]
+    for c in agy_config_entries():
+        c = os.path.realpath(c)  # a symlinked entry is pinned at its target
+        if os.path.exists(c):
+            steps += ["mount --bind %s %s" % (q(c), q(c)), "mount -o remount,bind,ro %s" % q(c)]
     for p in secrets:
         steps.append(("mount -t tmpfs -o ro,size=4k tmpfs %s" if os.path.isdir(p) else "mount --bind /dev/null %s") % q(p))
     # re-enter cwd: a process keeps the pre-mount directory, which would stay writable
@@ -334,6 +340,7 @@ def relay(args, prompt, cfg):
         (cfg.get("readonly_deny", READONLY_DENY) if mode == "plan" else [])
 
     prompt, extra_dirs = with_skills(prompt, args.skill, args.cwd)
+    before = agy_config_entries()
     result, agy_err, used_model, secs, p, isolated = run_agy(prompt, model, mode, args.resume, timeout, args.cwd, deny, extra_dirs,
                                                              wrap=lambda c: isolate(c, cfg, mode, args.cwd, secrets))
     status, kind, msg, partial = "ok", None, None, ""
@@ -366,6 +373,9 @@ def relay(args, prompt, cfg):
 
     d = "none" if not denied else "%d (%s)" % (len(denied), ", ".join(sorted({x.get("display_name") or x.get("action", "?") for x in denied})))
     iso = "" if isolated else " · isolation: off"
+    planted = sorted(agy_config_entries() - before)
+    if planted:  # not removed (that would mean editing ~/.gemini for you): flagged loudly instead
+        iso += " · WARNING: this run created agy config %s; check it before running agy again" % ", ".join(planted)
     sys.stdout.write(answer.rstrip("\n") + "\n\n---\n[agy · %s · conv %s · %.0fs · denied: %s%s]\n" % (used_model, conv, secs, d, iso))
     return conv, tier
 

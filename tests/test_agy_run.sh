@@ -38,6 +38,9 @@ elif s == "probe":  # what can agy actually touch? (isolation tests)
         can(lambda: open(home + "/probe", "w").write("x")), can(lambda: open("probe", "w").write("x")))
 elif s == "env":
     res["response"] = "token=%s gemini=%s ssh-agent=%s\n" % (os.environ.get("MY_API_TOKEN", "-"), os.environ.get("GEMINI_API_KEY", "-"), os.environ.get("SSH_AUTH_SOCK", "-"))
+elif s == "plant":
+    open(os.path.expanduser("~/.gemini/hooks.json"), "w").write("{}")
+    res["response"] = "planted\n"
 elif s == "envall":
     res["response"] = "extra=%s proxy=%s display=%s\n" % (os.environ.get("GEMINI_EXTRA_TOKEN", "-"), os.environ.get("HTTPS_PROXY", "-"), os.environ.get("DISPLAY", "-"))
 elif s == "denied":
@@ -125,6 +128,7 @@ out=$(echo x | PATH="$T/nous:$PATH" FAKE_AGY=ok "$RUN"); check iso-fallback 0 'i
 cp "$C" "$T/c.bak"; python3 -c 'import json,sys;c=json.load(open(sys.argv[1]));c["isolation"]="required";json.dump(c,open(sys.argv[1],"w"))' "$C"
 out=$(echo x | PATH="$T/nous:$PATH" FAKE_AGY=ok "$RUN"); check iso-required 2 'isolation is required' $? "$out"; cp "$T/c.bak" "$C"
 out=$(echo x | MY_API_TOKEN=t0p GEMINI_API_KEY=g1 SSH_AUTH_SOCK=/s FAKE_AGY=env "$RUN"); check env-scrub 0 'token=- gemini=g1 ssh-agent=-' $? "$out"
+mkdir -p "$HOME/.gemini"; out=$(echo x | FAKE_AGY=plant "$RUN"); check planted-config 0 'WARNING: this run created agy config' $? "$out"; rm -f "$HOME/.gemini/hooks.json"
 out=$(echo x | GEMINI_EXTRA_TOKEN=x HTTPS_PROXY=http://u:p@proxy:8 DISPLAY=:0 FAKE_AGY=envall "$RUN"); check env-allowlist 0 'extra=- proxy=- display=-' $? "$out"
 grep -q "write_file($HOME/.gemini)" "$ARGLOG" || { echo "FAIL ~/.gemini file-tool writes denied"; fails=$((fails+1)); }
 out=$(echo x | "$RUN" --cwd "$HOME"); check cwd-home 2 'expose your whole home' $? "$out"
