@@ -78,10 +78,24 @@ UNSHARE = ["unshare", "-rmipf", "--mount-proc"]  # + IPC namespace: no access to
 
 
 def agy_config_entries():
-    """agy config/extension entries that exist now. Existence checks only: nothing under ~/.gemini is opened."""
-    home = os.path.expanduser("~")
-    return {os.path.join(home, ".gemini", b, n) for b in ("", "antigravity-cli", "antigravity") for n in AGY_CONFIG_NAMES
-            if os.path.lexists(os.path.join(home, ".gemini", b, n))}
+    """agy config/extension entries that exist now -> identity (inode, mtime, link target, target exists).
+    Metadata only: nothing under ~/.gemini is opened."""
+    home, out = os.path.expanduser("~"), {}
+    for b in ("", "antigravity-cli", "antigravity"):
+        for n in AGY_CONFIG_NAMES:
+            c = os.path.join(home, ".gemini", b, n)
+            try:
+                st = os.lstat(c)
+            except OSError:
+                continue
+            out[c] = (st.st_ino, st.st_mtime_ns, os.readlink(c) if os.path.islink(c) else None, os.path.exists(c))
+    return out
+
+
+def planted_note(before):
+    changed = sorted(c for c, ident in agy_config_entries().items() if before.get(c) != ident)
+    # not undone (that would mean editing ~/.gemini for you): flagged loudly on every outcome instead
+    return " · WARNING: this run created or changed agy config %s; check it before running agy again" % ", ".join(changed) if changed else ""
 
 
 def isolate(cmd, cfg, mode, cwd, secrets):
@@ -142,7 +156,8 @@ def isolate(cmd, cfg, mode, cwd, secrets):
     # in every mode, so Gemini can't plant hooks or settings for later runs. Existence checks only: nothing
     # under ~/.gemini is opened, and auth files are never touched.
     for c in agy_config_entries():
-        c = os.path.realpath(c)  # a symlinked entry is pinned at its target
+        # a symlink can't be a mount point: its target is pinned, retargeting the link is caught by planted_note
+        c = os.path.realpath(c)
         if os.path.exists(c):
             steps += ["mount --bind %s %s" % (q(c), q(c)), "mount -o remount,bind,ro %s" % q(c)]
     for p in secrets:
@@ -341,41 +356,47 @@ def relay(args, prompt, cfg):
 
     prompt, extra_dirs = with_skills(prompt, args.skill, args.cwd)
     before = agy_config_entries()
-    result, agy_err, used_model, secs, p, isolated = run_agy(prompt, model, mode, args.resume, timeout, args.cwd, deny, extra_dirs,
-                                                             wrap=lambda c: isolate(c, cfg, mode, args.cwd, secrets))
-    status, kind, msg, partial = "ok", None, None, ""
-    conv = (result or {}).get("conversation_id") or args.resume or "?"
-    if result is None:
-        text = (agy_err or {}).get("short_error") or (p.stderr.strip().splitlines() or ["no output (exit %d)" % p.returncode])[-1]
-        kind, msg = classify(text), "agy failed: " + text
-    elif result.get("finished_reason") == "print_timeout" or (agy_err and agy_err.get("reason") == "print_timeout"):
-        partial = partial_text(p.stdout)
-        kind, msg = "timeout", "timeout after %ds (model %s); partial turn kept in conv %s, continue it with --resume %s, or raise this tier's `timeout` in %s." % (timeout, used_model, conv, conv, CONF_PATH)
-    elif result.get("status") != "SUCCESS" or agy_err:
-        text = result.get("error") or (agy_err or {}).get("short_error") or "status " + str(result.get("status"))
-        kind, msg = classify(text + " " + json.dumps(agy_err or {})), "agy failed: " + text
-    denied = (result or {}).get("denied_actions") or []
-    answer = (result or {}).get("response") or ""
-    if not kind and denied and not answer.strip():
-        # agy reports SUCCESS even when an auto-denied action ended the turn with nothing to show
-        names = ", ".join(sorted({d.get("display_name") or d.get("action", "?") for d in denied}))
-        kind, msg = "denied", "agy's turn ended after %d denied action(s) (%s) with no answer (conv %s). Rephrase the task, or use --mode edit if changes are intended." % (len(denied), names, conv)
-    if kind:
-        status = kind
-    u = (result or {}).get("usage") or {}
-    log_usage(cfg, tier=tier, model=used_model, mode=mode, seconds=round(secs, 1), status=status,
-              tokens_in=u.get("input_tokens", 0), tokens_out=u.get("output_tokens", 0),
-              tokens_thinking=u.get("thinking_tokens", 0), tokens_cached=u.get("cache_read_tokens", 0))
-    if kind:
-        e = Fail(kind, msg)
-        e.partial = partial if kind == "timeout" else ""
-        raise e
+    try:
+        result, agy_err, used_model, secs, p, isolated = run_agy(prompt, model, mode, args.resume, timeout, args.cwd, deny, extra_dirs,
+                                                                 wrap=lambda c: isolate(c, cfg, mode, args.cwd, secrets))
+        status, kind, msg, partial = "ok", None, None, ""
+        conv = (result or {}).get("conversation_id") or args.resume or "?"
+        if result is None:
+            text = (agy_err or {}).get("short_error") or (p.stderr.strip().splitlines() or ["no output (exit %d)" % p.returncode])[-1]
+            kind, msg = classify(text), "agy failed: " + text
+        elif result.get("finished_reason") == "print_timeout" or (agy_err and agy_err.get("reason") == "print_timeout"):
+            partial = partial_text(p.stdout)
+            kind, msg = "timeout", "timeout after %ds (model %s); partial turn kept in conv %s, continue it with --resume %s, or raise this tier's `timeout` in %s." % (timeout, used_model, conv, conv, CONF_PATH)
+        elif result.get("status") != "SUCCESS" or agy_err:
+            text = result.get("error") or (agy_err or {}).get("short_error") or "status " + str(result.get("status"))
+            kind, msg = classify(text + " " + json.dumps(agy_err or {})), "agy failed: " + text
+        denied = (result or {}).get("denied_actions") or []
+        answer = (result or {}).get("response") or ""
+        if not kind and denied and not answer.strip():
+            # agy reports SUCCESS even when an auto-denied action ended the turn with nothing to show
+            names = ", ".join(sorted({d.get("display_name") or d.get("action", "?") for d in denied}))
+            kind, msg = "denied", "agy's turn ended after %d denied action(s) (%s) with no answer (conv %s). Rephrase the task, or use --mode edit if changes are intended." % (len(denied), names, conv)
+        if kind:
+            status = kind
+        u = (result or {}).get("usage") or {}
+        log_usage(cfg, tier=tier, model=used_model, mode=mode, seconds=round(secs, 1), status=status,
+                  tokens_in=u.get("input_tokens", 0), tokens_out=u.get("output_tokens", 0),
+                  tokens_thinking=u.get("thinking_tokens", 0), tokens_cached=u.get("cache_read_tokens", 0))
+        if kind:
+            e = Fail(kind, msg)
+            e.partial = partial if kind == "timeout" else ""
+            raise e
+    except Fail as e:
+        note = planted_note(before)
+        if not note:
+            raise
+        e2 = Fail(e.kind, str(e) + note)
+        e2.partial = getattr(e, "partial", "")
+        raise e2
 
     d = "none" if not denied else "%d (%s)" % (len(denied), ", ".join(sorted({x.get("display_name") or x.get("action", "?") for x in denied})))
     iso = "" if isolated else " · isolation: off"
-    planted = sorted(agy_config_entries() - before)
-    if planted:  # not removed (that would mean editing ~/.gemini for you): flagged loudly instead
-        iso += " · WARNING: this run created agy config %s; check it before running agy again" % ", ".join(planted)
+    iso += planted_note(before)
     sys.stdout.write(answer.rstrip("\n") + "\n\n---\n[agy · %s · conv %s · %.0fs · denied: %s%s]\n" % (used_model, conv, secs, d, iso))
     return conv, tier
 
